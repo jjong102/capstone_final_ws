@@ -1,7 +1,7 @@
 third_impact:
   ros__parameters:
     require_localization_ready: true  # stationary whole-map scan initialization before driving
-    xy_tolerance: 0.02  # estimated return-position error; physical accuracy requires field validation
+    xy_tolerance: 0.03  # estimated return-position error; physical accuracy requires field validation
     yaw_tolerance_deg: 5.0
     settle_seconds: 1.0
     capture_seconds: 2.0

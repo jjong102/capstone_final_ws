@@ -51,7 +51,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
     def __init__(self):
         super().__init__('third_impact')
         defaults = dict(mode='mission', patrol_timing_debug=False, map_file='', state_file='~/.ros/third_impact/goal.json',
-                        xy_tolerance=.02, yaw_tolerance_deg=5., settle_seconds=1.,
+                        xy_tolerance=.03, yaw_tolerance_deg=5., settle_seconds=1.,
                         capture_seconds=2., align_radius=.4, scan_timeout=.45,
                         patrol_tolerance=.05,
                         return_max_speed=.4, return_max_angular_speed=.35, return_obstacle_margin=.01,
