@@ -33,6 +33,7 @@ class LocalizationBootstrap(Node):
         self.rear = self.declare_parameter('rear_scan', '/rplidar2/scan_filtered').value
         self.search_timeout = float(self.declare_parameter('search_timeout', 20.).value)
         self.tf = Buffer(); self.listener = TransformListener(self.tf, self)
+        self.scan_input_status = {}; self.cloud_status = {}
         self.model = None; self.scans = {}; self.odom = None; self.odom_time = 0.
         self.amcl = None; self.amcl_time = 0.; self.amcl_active = False
         self.state = 'WAIT_MAP'; self.reason = '지도를 기다립니다.'; self.ready = False
@@ -106,12 +107,20 @@ class LocalizationBootstrap(Node):
         return (self.get_clock().now().nanoseconds-Time.from_msg(stamp).nanoseconds)*1e-9
 
     def on_scan(self,key,msg):
-        if not 0. <= self.age(msg.header.stamp) <= .5:
+        age = self.age(msg.header.stamp)
+        if not hasattr(self, 'scan_input_status'):
+            self.scan_input_status = {}
+        received = dict(source_age_s=age, frame=msg.header.frame_id)
+        self.scan_input_status[key] = received
+        if not 0. <= age <= .5:
+            received['result'] = 'scan_stamp_out_of_range'
             return
         try:
             tf=self.tf.lookup_transform('base_link',msg.header.frame_id,Time.from_msg(msg.header.stamp))
-        except TransformException:
+        except TransformException as exc:
+            received.update(result='sensor_tf_unavailable', error=str(exc))
             return
+        received['result'] = 'accepted'
         q=tf.transform.rotation; x,y,z,w=q.x,q.y,q.z,q.w
         rotation=np.array([[1-2*(y*y+z*z),2*(x*y-z*w)],[2*(x*y+z*w),1-2*(x*x+z*z)]])
         ranges=np.asarray(msg.ranges); angles=msg.angle_min+np.arange(len(ranges))*msg.angle_increment
@@ -123,9 +132,15 @@ class LocalizationBootstrap(Node):
 
     def cloud(self):
         now=time.monotonic()
-        if any(k not in self.scans or now-self.scans[k][0]>.5 for k in ('front','rear')):
+        ages = {k: now-self.scans[k][0] if k in self.scans else None for k in ('front','rear')}
+        self.cloud_status = dict(scan_accepted_age_s=ages)
+        if any(age is None or age > .5 for age in ages.values()):
+            self.cloud_status['reason'] = 'scan_missing_or_stale'
             return None
-        if abs(self.scans['front'][1]-self.scans['rear'][1])*1e-9>.15:
+        skew = abs(self.scans['front'][1]-self.scans['rear'][1])*1e-9
+        self.cloud_status['pair_skew_s'] = skew
+        if skew > .15:
+            self.cloud_status['reason'] = 'scan_pair_skew'
             return None
         self.observation_stamp = Time(nanoseconds=max(self.scans[k][1] for k in ('front','rear')))
         self.sensor_clouds = {}; self.sensor_origins = {}
@@ -136,9 +151,11 @@ class LocalizationBootstrap(Node):
                     'base_link', Time(nanoseconds=stamp), 'odom').transform
                 self.sensor_clouds[key] = apply_transform(np.c_[points, np.zeros(len(points))], motion)[:,:2]
                 self.sensor_origins[key] = apply_transform([[*origin, 0.]], motion)[0,:2]
-        except TransformException:
+        except TransformException as exc:
+            self.cloud_status.update(reason='scan_motion_tf_unavailable', sensor=key, error=str(exc))
             return None
         cloud=voxel(np.vstack(list(self.sensor_clouds.values())),.025)
+        self.cloud_status.update(reason='ready' if len(cloud)>=80 else 'insufficient_points', points=len(cloud))
         return cloud if len(cloud)>=80 else None
 
     def odom_pose(self):
@@ -349,7 +366,11 @@ class LocalizationBootstrap(Node):
         data={'state':self.state,'ready':self.ready,'reason':self.reason,
               'tracking_established':self.tracking_active,
               'motion_allowed':self.ready,
-              'quality':self.last_quality,'search':self.last_search}
+              'quality':self.last_quality,'search':self.last_search,
+              'sensor_health':dict(getattr(self, 'cloud_status', {}),
+                  odom_age_s=time.monotonic()-self.odom_time if self.odom is not None else None,
+                  odom_ready=self.odom is not None and time.monotonic()-self.odom_time <= .4,
+                  scan_input=getattr(self, 'scan_input_status', {}))}
         self.status_pub.publish(String(data=json.dumps(data)))
 
     def close(self):

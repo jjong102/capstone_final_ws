@@ -96,7 +96,8 @@ def start(context, mode):
     # Match existing serial launch hardware and URDF without launching a second driver.
     urdf = (Path(share('amr'))/'description/amr_description.urdf').read_text()
     supervisor = Node(package='third_impact', executable='impact_node', output='screen',
-                      parameters=[values['impact_params'], {'mode': mode, 'map_file': values['map'], 'state_file': values['state_file']}])
+                      parameters=[values['impact_params'], {'mode': mode, 'map_file': values['map'], 'state_file': values['state_file'],
+                          'patrol_timing_debug': LaunchConfiguration('log', default='false').perform(context).lower() == 'true'}])
     actions = [
         RegisterEventHandler(OnProcessExit(target_action=supervisor,
             on_exit=[EmitEvent(event=Shutdown(reason='third_impact supervisor exited'))])),

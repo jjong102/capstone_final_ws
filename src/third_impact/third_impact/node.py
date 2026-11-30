@@ -50,7 +50,7 @@ class _ZoneRect:
 class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node):
     def __init__(self):
         super().__init__('third_impact')
-        defaults = dict(mode='mission', map_file='', state_file='~/.ros/third_impact/goal.json',
+        defaults = dict(mode='mission', patrol_timing_debug=False, map_file='', state_file='~/.ros/third_impact/goal.json',
                         xy_tolerance=.02, yaw_tolerance_deg=5., settle_seconds=1.,
                         capture_seconds=2., align_radius=.4, scan_timeout=.45,
                         patrol_tolerance=.05,
@@ -120,6 +120,8 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
         self.arrival_pub = self.create_publisher(Empty, '/arrival_at_goal', 10)
         self.status_pub = self.create_publisher(String, '/third_impact/status', 10)
         self.event_pub = self.create_publisher(String, '/third_impact/events', 10)
+        self.patrol_timing_pub = (self.create_publisher(String, '/third_impact/patrol_timing', 100)
+                                  if self.p['patrol_timing_debug'] else None)
         self.marker_pub = self.create_publisher(MarkerArray, '/third_impact/markers', durable)
         self.planning_map_pub = self.create_publisher(OccupancyGrid, '/third_impact/planning_map', durable)
         self.navigation_map_pub = self.create_publisher(OccupancyGrid, '/third_impact/navigation_map', durable)
@@ -586,6 +588,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
         key = (id(self.grid), repr(boundary), repr(saved_exclusion), repr(exclusion), self.intent == 'return', extra, repr(anchor))
         if key == self.navigation_map_key:
             return
+        started = time.monotonic()
         msg = copy.deepcopy(self.grid)
         info = msg.info
         origin = [info.origin.position.x, info.origin.position.y, yaw(info.origin.orientation)]
@@ -597,6 +600,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
         msg.data = cells.astype(np.int8).ravel().tolist()
         msg.header.stamp = self.get_clock().now().to_msg()
         self.navigation_map_pub.publish(msg)
+        navigation_map_ms = (time.monotonic()-started)*1000.
         # Global planner's inscribed-cost radius already accounts for the
         # smaller body half-size. Add only the missing disk radius plus 10cm.
         planning = copy.deepcopy(msg)
@@ -605,8 +609,14 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
         planning.data = region_map(np.asarray(self.grid.data).reshape(info.height, info.width),
             info.resolution, origin, boundary if saved_exclusion is not None else None,
             exclusion if self.intent != 'return' else None, extra_margin, anchor).astype(np.int8).ravel().tolist()
+        planning.header.stamp = self.get_clock().now().to_msg()
         self.planning_map_pub.publish(planning)
+        self.planning_map_stamp_ns = Time.from_msg(planning.header.stamp).nanoseconds
         self.navigation_map_key = key
+        self.planning_map_revision = getattr(self, 'planning_map_revision', 0)+1
+        self.planning_map_published_at = time.monotonic()
+        PatrolPlanning.record_patrol_timing(self, 'planning_map_published', started,
+            navigation_map_ms=navigation_map_ms, width=info.width, height=info.height, intent=self.intent)
 
     def _patrol_exclusion(self, pose):
         """Permit only the dedicated departure to cross the saved exclusion."""
@@ -755,38 +765,67 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
                 self.begin_patrol_recovery()
 
     def patrol_target(self):
+        started = time.monotonic()
         if self.candidates is None or not len(self.candidates):
+            PatrolPlanning.record_patrol_timing(self, 'target_search', started, result='no_candidates', checked=0)
             return None
         origin = self.grid.info.origin
         base = [origin.position.x, origin.position.y, yaw(origin.orientation)]
         current = self.pose()
         if current is None:
+            PatrolPlanning.record_patrol_timing(self, 'target_search', started, result='no_pose', checked=0)
             return None
         costmap = self.patrol_costmap
-        if costmap is None or time.monotonic()-self.patrol_costmap_stamp > 2.:
+        costmap_age = time.monotonic()-self.patrol_costmap_stamp if costmap is not None else None
+        map_stamp = getattr(self, 'planning_map_stamp_ns', 0)
+        awaiting_departure_map = (getattr(self, 'patrol_departure_alignment', False) and costmap is not None
+                                  and Time.from_msg(costmap.header.stamp).nanoseconds < map_stamp)
+        if costmap_age is None or costmap_age > 2. or awaiting_departure_map:
+            self.patrol_waiting_for_costmap = True
             self.detail = '최신 전역 비용 지도 대기: 도달 가능한 목표 확인 전 정지'
+            PatrolPlanning.record_patrol_timing(self, 'target_search', started,
+                result='costmap_wait', checked=0, costmap_age_s=costmap_age)
             return None
+        component_started = time.monotonic()
         connected = costmap_component(costmap, current)
-        info = costmap.metadata
-        cost_origin = [info.origin.position.x, info.origin.position.y, yaw(info.origin.orientation)]
-        now = time.monotonic()
-        self.patrol_rejected = [(p, end) for p, end in self.patrol_rejected if end > now]
-        margin = math.hypot(self.p['footprint_half_length'], self.p['footprint_half_width'])+.05
-        for index in np.random.permutation(len(self.candidates)):
-            row, col = self.candidates[index]
-            p = transform(np.array([[(col+.5)*self.grid.info.resolution, (row+.5)*self.grid.info.resolution]]), base)[0]
-            local = relative(cost_origin, [*p, 0.])
-            cx, cy = math.floor(local[0]/info.resolution), math.floor(local[1]/info.resolution)
-            if not (0 <= cx < info.size_x and 0 <= cy < info.size_y and connected[cy, cx]):
-                continue
-            if any(np.linalg.norm(p-np.asarray(rejected)) < .5 for rejected, _ in self.patrol_rejected):
-                continue
-            if (inside_patrol_region(p, self.data['boundary'], margin)
-                    and outside_exclusion(p, self.data['rectangle'], margin)
-                    and np.linalg.norm(p-current[:2]) > .6):
-                return [*p, random.uniform(-math.pi, math.pi)]
-        self.detail = '이동 가능한 정찰 목표 없음: 비용 지도 갱신 후 재탐색'
-        return None
+        component_ms = (time.monotonic()-component_started)*1000.
+        scan_started = time.monotonic()
+        checked = 0
+        target = None
+        if connected.any():
+            margin = math.hypot(self.p['footprint_half_length'], self.p['footprint_half_width'])+.05
+            points = PatrolPlanning.patrol_candidate_points(self, self.grid.info.resolution, base, margin)
+            info = costmap.metadata
+            cost_origin = [info.origin.position.x, info.origin.position.y, yaw(info.origin.orientation)]
+            local = PatrolPlanning.points_in_frame(points, cost_origin)
+            cols, rows = np.floor(local/info.resolution).astype(int).T
+            checked = len(points)
+            indices = np.flatnonzero((cols >= 0) & (cols < info.size_x) &
+                                     (rows >= 0) & (rows < info.size_y))
+            indices = indices[connected[rows[indices], cols[indices]]]
+            points = points[indices]
+            now = time.monotonic()
+            self.patrol_rejected = [(p, end) for p, end in self.patrol_rejected if end > now]
+            allowed = np.sum((points-current[:2])**2, axis=1) > .6**2
+            for rejected, _ in self.patrol_rejected:
+                allowed &= np.sum((points-rejected)**2, axis=1) >= .5**2
+            points = points[allowed]
+            if len(points):
+                if getattr(self, 'patrol_departure_alignment', False):
+                    delta = points-current[:2]
+                    forward = delta[:, 0]*math.cos(current[2])+delta[:, 1]*math.sin(current[2])
+                    if np.any(forward > 0.):
+                        points = points[forward > 0.]
+                point = points[random.randrange(len(points))]
+                target = [float(point[0]), float(point[1]), random.uniform(-math.pi, math.pi)]
+        PatrolPlanning.record_patrol_timing(self, 'target_search', started,
+            result='selected' if target is not None else ('exhausted' if checked else 'no_connected_candidates'),
+            checked=checked, total=len(self.candidates), scan_ms=(time.monotonic()-scan_started)*1000.,
+            component_ms=component_ms, costmap_age_s=costmap_age, target=target)
+        if target is None:
+            self.patrol_waiting_for_costmap = True
+            self.detail = '이동 가능한 정찰 목표 없음: 비용 지도 갱신 후 재탐색'
+        return target
 
     def match_ok(self, result):
         return (result is not None and result['rmse'] <= self.p['match_rmse']
@@ -847,6 +886,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
                     reasons.append(f"방향 보정량 {angle:.1f}° > 허용 {self.p['match_max_angle_deg']:.1f}°")
             self.alignment_diagnostics = diagnostic
             if reasons:
+                self.near_error_checks = 0
                 self.alignment_valid_count=0;self.alignment_last_pose=None
                 self.align_velocity=(0.,0.);self.settled_since=None
                 self.alignment_reject_since = self.alignment_reject_since or now
@@ -877,6 +917,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
             xy = np.linalg.norm(error[:2]); heading = abs(error[2])
             satisfied = xy < self.p['xy_tolerance'] and heading <= math.radians(self.p['yaw_tolerance_deg'])
             if satisfied:
+                self.near_error_checks = 0
                 self.align_velocity = (0., 0.)
                 if self.stopped():
                     self.settled_since = self.settled_since or now
@@ -889,6 +930,18 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
                     self.settled_since = None
             else:
                 self.settled_since = None
+                if self.p['xy_tolerance'] <= xy <= self.p['xy_tolerance']+.008:
+                    self.near_error_checks = (getattr(self, 'near_error_checks', 0)+1 if self.stopped() else 0)
+                    diagnostic.update(phase='FINE_BOUNDARY_VERIFY', boundary_checks=self.near_error_checks)
+                    if self.near_error_checks < 3:
+                        self.align_velocity = (0., 0.)
+                        self.return_command(pose,0.,0.,True)
+                        self.detail = f'도착 기준 근처: 정지 후 새 스캔 확인 {self.near_error_checks}/3'
+                        return
+                    self.near_error_checks = 0
+                    self.start_micro_adjustment(pose, error)
+                    return
+                self.near_error_checks = 0
                 if xy > self.p['xy_tolerance']:
                     bearing = wrap(math.atan2(-error[1], -error[0])-error[2])
                     if min(abs(bearing), math.pi-abs(bearing)) > .25:
@@ -1072,6 +1125,7 @@ class ImpactNode(PatrolPlanning, PatrolControl, PatrolExit, ReturnControl, Node)
                           'waiting': self.return_wait_reason,
                           'plan_failure': self.return_plan_diagnostic,
                           'first_plan_failure': self.return_first_failure,
+                          'last_micro_failure': getattr(self, 'last_micro_failure', None),
                           'collision_check': self.return_collision},
                'localization': dict(self.localization_info,
                                     fresh=time.monotonic()-self.localization_stamp <= 2.),

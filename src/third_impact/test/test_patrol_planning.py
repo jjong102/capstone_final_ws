@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS, MethodType
@@ -123,3 +124,48 @@ def test_rejected_neighborhood_is_skipped_until_cooldown_expires():
     n.patrol_rejected=[([3.5,1.5],time.monotonic()-1)]
     n.candidates=np.array([[1,3]])
     assert ImpactNode.patrol_target(n)[0]==3.5
+
+def test_target_search_skips_candidates_when_start_component_is_empty():
+    n, *_ = robot()
+    n.on_patrol_costmap(grid(np.full((10, 10), 254)))
+    n.grid = NS(info=NS(origin=n.patrol_costmap.metadata.origin, resolution=1.))
+    n.candidates = np.array([[1, 3], [1, 4]])
+    n.data = {'boundary': [5, 5, 0, 10, 10], 'rectangle': [20, 20, 0, 1, 1]}
+    n.p.update(footprint_half_length=.35, footprint_half_width=.22)
+    n.patrol_timing_pub = Mock()
+
+    assert ImpactNode.patrol_target(n) is None
+
+    msg = n.patrol_timing_pub.publish.call_args.args[0]
+    entry = json.loads(msg.data)
+    assert entry['stage'] == 'target_search'
+    assert entry['result'] == 'no_connected_candidates'
+    assert entry['checked'] == 0 and entry['total'] == 2
+    assert 0 <= entry['scan_ms'] <= entry['elapsed_ms']
+    assert 0 <= entry['component_ms'] <= entry['elapsed_ms']
+
+
+def test_departure_preflight_holds_nav_until_alignment_for_bag_like_heading_error():
+    n, accepted, result, handle = robot()
+    n.patrol_departure_alignment = True
+    n.pose = lambda: np.array([1.5, 1.5, -np.deg2rad(19.)])
+    n.request_patrol_plan([3.5, 1.5, 0.])
+    accepted.set_result(handle)
+    result.set_result(answer())
+
+    n.send_nav.assert_not_called()
+    n.stop.assert_called_once()
+    assert n.patrol_retry_target == [3.5, 1.5, 0.]
+    assert n.patrol_rear_turn['phase'] == 'STOP'
+    assert n.patrol_rear_turn['departure']
+    assert n.patrol_rear_turn['heading'] == 0.
+
+
+def test_costmap_update_wakes_wait_without_generic_retry_delay():
+    n, *_ = robot()
+    n.patrol_waiting_for_costmap = True
+    n.next_attempt = time.monotonic() + 2.
+    n.on_patrol_costmap(grid(np.zeros((10, 10))))
+
+    assert not n.patrol_waiting_for_costmap
+    assert n.next_attempt == n.patrol_costmap_stamp

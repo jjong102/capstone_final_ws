@@ -154,3 +154,55 @@ def test_small_readiness_pause_preserves_route_but_manual_pause_replans():
         else:
             assert n.return_route is route
             n.request_return_path.assert_not_called()
+
+
+def test_final_pass_stops_instead_of_turning_toward_sideways_residual():
+    n,p,cmd,_ = robot()
+    # 19:16:57.821: passed the target longitudinally, with 1.57 cm lateral error.
+    p[:] = [.00177, -.01568, math.radians(33.68)]
+    n.micro_adjustment = dict(phase='IN', target=np.zeros(3), staging=np.array([-.16,0.,0.]),
+                              side=-1., origin=np.zeros(3), started=90., progress=99., best=.016)
+    n.return_command = Mock()
+    with patch('third_impact.return_control.time.monotonic', return_value=100.):
+        assert n.tick_micro_adjustment(p)
+    assert n.micro_adjustment['phase'] == 'SETTLE_IN'
+    n.return_command.assert_called_once_with(p,0.,0.,True)
+    assert not n.return_reapproach_pending
+
+
+def test_near_threshold_rechecks_then_uses_straight_trim_after_two_full_passes():
+    n,p,cmd,_ = robot()
+    n.micro_attempts = 2
+    n.alignment_valid_count = 3
+    n.return_command = Mock()
+    fit = dict(pose=np.array([-.0184147,-.0105092,.05508]),
+               rmse=.0071, overlap=.98, observability=.19, condition=4.2)
+    for i in range(3):
+        n.scan_key = lambda i=i: (i,i)
+        with patch('third_impact.return_control.time.monotonic', return_value=100.+.1*i), \
+             patch('third_impact.node.register_scan', return_value=fit):
+            n.align()
+            if i < 2:
+                assert n.micro_adjustment is None
+                n.align()  # Repeated control tick with the same observation does not count.
+                assert n.near_error_checks == i+1
+    assert n.micro_adjustment['phase'] == 'TRIM'
+    assert n.micro_attempts == 2 and n.micro_trim_used
+    assert not n.return_reapproach_pending
+    with patch('third_impact.return_control.time.monotonic', return_value=100.3):
+        n.tick_micro_adjustment(p)
+    _, linear, angular, guarded = n.return_command.call_args.args
+    assert 0 < linear <= .018 and angular == 0 and guarded
+    n.arrival_pub.publish.assert_not_called()
+
+
+def test_micro_direction_failure_keeps_specific_measured_reason():
+    n,p,_,_ = robot()
+    p[:] = [0.,0.,.61]
+    n.micro_adjustment = dict(phase='IN', target=np.zeros(3), origin=np.zeros(3), started=99.)
+    with patch('third_impact.return_control.time.monotonic', return_value=100.):
+        n.tick_micro_adjustment(p)
+    assert n.return_reapproach_pending
+    assert '방향' in n.last_micro_failure['reason']
+    assert n.last_micro_failure['heading_error_deg'] > 34.
+    assert n.last_micro_failure['phase'] == 'MICRO_IN'

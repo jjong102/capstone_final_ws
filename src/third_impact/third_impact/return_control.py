@@ -39,6 +39,9 @@ class ReturnControl:
         self.return_reapproach_pending = False
         self.micro_adjustment = None
         self.micro_attempts = 0
+        self.micro_trim_used = False
+        self.near_error_checks = 0
+        self.last_micro_failure = None
         self.return_alignment_wait = False
         self.position_alignment = None
         self.fine_alignment_started = None
@@ -68,6 +71,7 @@ class ReturnControl:
     def pause_return(self):
         self.return_pause_manual = getattr(self, 'return_pause_manual', False) or bool(self.manual)
         self.micro_adjustment = None
+        self.near_error_checks = 0
         handle = getattr(self, 'return_plan_handle', None)
         if handle is not None:
             handle.cancel_goal_async()
@@ -378,7 +382,11 @@ class ReturnControl:
         """Queue one actual staging manoeuvre; never count repeated requests."""
         if getattr(self, 'return_reapproach_pending', False):
             return
+        if reason.startswith(('짧은 위치 보정', '작은 위치 보정')):
+            self.last_micro_failure = dict(getattr(self, 'alignment_diagnostics', {}),
+                reason=reason, time=time.time(), micro_attempts=self.micro_attempts)
         self.micro_adjustment = None
+        self.near_error_checks = 0
         self.stop()
         self.return_last_v = self.return_last_w = 0.
         self.return_epoch += 1
@@ -416,13 +424,34 @@ class ReturnControl:
         map_T_goal = map_T_robot * inverse(goal_T_robot). The saved goal/reference
         is never overwritten; completion still uses fresh ICP against that reference.
         """
-        if getattr(self, 'micro_attempts', 0) >= 2 or np.linalg.norm(error[:2]) > .08:
-            self.reapproach_return('작은 위치 보정 범위 또는 횟수 초과')
+        if np.linalg.norm(error[:2]) > .08:
+            self.reapproach_return('작은 위치 보정 시작 오차 8cm 초과')
             return
         heading = wrap(pose[2]-error[2])
         offset = transform(np.asarray([error[:2]]), [0.,0.,heading])[0]
         target = np.array([*(pose[:2]-offset), heading])
         grid = self.return_grid()
+        # Near the tolerance, one short straight trim can remove longitudinal
+        # error without repeating a full out/in pass for a small lateral offset.
+        delta = relative(pose, target)
+        if (not getattr(self, 'micro_trim_used', False) and np.linalg.norm(error[:2]) <= .03
+                and abs(delta[1]) <= self.p['xy_tolerance']*.65 and .006 <= abs(delta[0]) <= .03):
+            trim_xy = transform(np.array([[delta[0],0.]]), pose)[0]
+            trim = np.array([*trim_xy, pose[2]])
+            if grid.corridor(pose, trim):
+                now = time.monotonic()
+                self.micro_trim_used = True
+                self.micro_adjustment = dict(target=trim, side=1. if delta[0] < 0. else -1.,
+                    phase='TRIM', started=now, progress=now, best=math.inf,
+                    origin=np.asarray(pose).copy())
+                self.stop()
+                self.return_last_v = self.return_last_w = 0.
+                self.settled_since = None
+                self.detail = '정밀 정합 기준 짧은 직선 위치 보정 준비'
+                return
+        if getattr(self, 'micro_attempts', 0) >= 2:
+            self.reapproach_return('작은 위치 보정 횟수 소진 (전·후진 2회)')
+            return
         selected = None
         for side in (-1., 1.):
             staging_xy = transform(np.array([[side*.16,0.]]), target)[0]
@@ -453,9 +482,17 @@ class ReturnControl:
             longitudinal_m=float(error[0]), lateral_m=float(error[1]),
             heading_error_deg=math.degrees(error[2]), updated_at=time.time(),
             attempts=self.micro_attempts, reference='frozen_icp_goal')
-        if (now-job['started'] > 45. or np.linalg.norm(pose[:2]-job['origin'][:2]) > .35
-                or abs(error[2])>.6):
-            self.reapproach_return('짧은 위치 보정의 시간·이동·방향 한도 초과')
+        trim = job['phase'] in ('TRIM', 'SETTLE_TRIM')
+        travel = float(np.linalg.norm(pose[:2]-job['origin'][:2]))
+        self.alignment_diagnostics.update(elapsed_s=now-job['started'], travel_m=travel)
+        if now-job['started'] > (12. if trim else 45.):
+            self.reapproach_return('짧은 위치 보정 시간 한도 초과')
+            return True
+        if travel > (.05 if trim else .35):
+            self.reapproach_return('짧은 위치 보정 이동 한도 초과')
+            return True
+        if abs(error[2]) > (.15 if trim else .6):
+            self.reapproach_return('짧은 위치 보정 방향 한도 초과')
             return True
         if job['phase'].startswith('SETTLE'):
             self.return_command(pose,0.,0.,True)
@@ -469,7 +506,10 @@ class ReturnControl:
                     self.fine_alignment_started = None
                     self.alignment_valid_count = 0
                     self.alignment_last_pose = None
-                    self.align_last_key = None
+                    self.align_last_key = self.scan_key()
+                    self.align_velocity = (0., 0.)
+                    self.align_valid_stamp = -math.inf
+                    self.near_error_checks = 0
                     self.match = None
                     self.detail = '짧은 위치 보정 완료: 저장 스캔으로 도착 조건 재검증'
             elif now-job['progress'] > 6.:
@@ -479,20 +519,40 @@ class ReturnControl:
         reverse = (job['side']<0) if job['phase']=='OUT' else (job['side']>0)
         delta = relative([pose[0],pose[1],pose[2]+(math.pi if reverse else 0.)], destination)
         distance = float(np.linalg.norm(delta[:2]))
-        if distance < .01:
+        # On the incoming leg, track the docking axis. A fixed lower bound
+        # on lookahead avoids a 90-degree bearing jump beside the target.
+        if job['phase'] in ('IN', 'TRIM'):
+            direction = -1. if reverse else 1.
+            remaining = -direction*error[0]
+            self.alignment_diagnostics['remaining_along_m'] = float(remaining)
+            finish = remaining <= (.004 if trim else .012)
+            if not finish:
+                if trim:
+                    v = direction*min(.018, .9*remaining)
+                    w = 0.
+                else:
+                    heading_error = math.atan2(-direction*error[1], max(.06, remaining))-error[2]
+                    v = direction*min(self.p['max_align_v'], .75*remaining)*max(0., math.cos(heading_error))**2
+                    w = float(np.clip(.8*heading_error, -self.p['max_align_w'], self.p['max_align_w']))
+        else:
+            finish = distance < .01
+            angle = wrap(math.atan2(delta[1],delta[0]))
+            speed = min(self.p['max_align_v'],.6*distance)*max(0.,math.cos(angle))**2
+            v = -speed if reverse else speed
+            w = float(np.clip(.8*angle,-self.p['max_align_w'],self.p['max_align_w']))
+        if finish:
             job.update(phase='SETTLE_'+job['phase'],progress=now)
             self.return_command(pose,0.,0.,True)
             return True
         if distance < job['best']-.003:
             job.update(best=distance,progress=now)
         if now-job['progress']>6.:
-            self.reapproach_return('짧은 위치 보정 진행 정체 또는 통로 차단')
+            reason = (getattr(self, 'return_collision', None) or {}).get('reason')
+            self.reapproach_return(f'짧은 위치 보정 통로 차단 ({reason})' if reason and reason != 'clear'
+                                   else '짧은 위치 보정 진행 정체')
             return True
-        angle = wrap(math.atan2(delta[1],delta[0]))
-        speed = min(self.p['max_align_v'],.6*distance)*max(0.,math.cos(angle))**2
-        w = float(np.clip(.8*angle,-self.p['max_align_w'],self.p['max_align_w']))
-        self.detail = '정밀 정합 기준 짧은 전·후진 위치 보정 중'
-        self.return_command(pose,-speed if reverse else speed,w,True)
+        self.detail = '정밀 정합 기준 짧은 직선 보정 중' if trim else '정밀 정합 기준 짧은 전·후진 위치 보정 중'
+        self.return_command(pose,v,w,True)
         return True
 
     def position_return(self, pose):

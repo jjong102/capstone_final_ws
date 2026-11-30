@@ -84,6 +84,7 @@ class PatrolExit:
             self.stop()
             if self.stopped():
                 self._initial_exclusion_exit = False
+                self.patrol_departure_alignment = True
                 self.patrol_exit_plan = None
                 self.patrol_exit_candidates = None
                 self.planning_anchor = None

@@ -8,6 +8,7 @@ from .core import wrap, swept_clear, travel_allowed, transform, stationary_allow
 REAR_TURN_ENTER = math.radians(120)
 REAR_TURN_EXIT = math.radians(20)
 REAR_TURN_SPEED = .30
+DEPARTURE_TURN_TOLERANCE = math.radians(8)
 
 
 def patrol_path_heading(points, pose):
@@ -58,6 +59,8 @@ def escape_heading(points, pose, boundary, exclusion, half_length, half_width):
 class PatrolControl:
     def init_patrol(self):
         self.patrol_rear_turn = None
+        self.patrol_departure_alignment = False
+        self.patrol_waiting_for_costmap = False
         self.patrol_pause_started = None
         self.patrol_recovery_check = {}
         self.patrol_sensor_wait_started = None
@@ -231,6 +234,8 @@ class PatrolControl:
         if turn is None:
             return False
         now = time.monotonic()
+        departure = turn.get('departure', False)
+        tolerance = DEPARTURE_TURN_TOLERANCE if departure else REAR_TURN_EXIT
         self.state = 'PATROL_BLOCKED' if turn['phase'] in ('BLOCKED', 'STALLED') else 'PATROL_RECOVERY'
         if self.nav_pending or self.nav_handle is not None:
             self.stop(); self.cancel_nav()
@@ -245,7 +250,7 @@ class PatrolControl:
             if not self.stopped():
                 return True
             difference = wrap(turn['heading']-pose[2])
-            if abs(difference) <= REAR_TURN_EXIT:
+            if abs(difference) <= tolerance:
                 self.patrol_rear_turn = None
                 self.patrol_progress_time = self.next_attempt = now
                 self._progress_watch = None
@@ -267,7 +272,8 @@ class PatrolControl:
             preferred = turn['sign'] or (-1 if abs(difference) >= math.radians(175)
                                          else (1 if difference > 0 else -1))
             grid = self.return_grid()
-            angle = next((angles[s] for s in (preferred, -preferred)
+            directions = (1 if difference > 0 else -1,) if departure else (preferred, -preferred)
+            angle = next((angles[s] for s in directions
                           if self.rear_turn_arc_clear(pose,angles[s],cloud,grid)), None)
             if angle is None or self.cloud() is None:
                 turn['phase'] = 'BLOCKED'
@@ -285,7 +291,7 @@ class PatrolControl:
             return True
         turn['last_yaw'] = float(pose[2])
         turn['remaining'] -= turn['sign']*delta
-        if turn['remaining'] <= REAR_TURN_EXIT:
+        if turn['remaining'] <= tolerance:
             self.stop()
             turn['phase'] = 'SETTLE'
             return True
@@ -295,7 +301,8 @@ class PatrolControl:
             self.stop()
             turn['phase'] = 'STALLED'
             return True
-        w = turn['sign']*min(REAR_TURN_SPEED, .65*turn['remaining'])
+        speed = min(REAR_TURN_SPEED, .65*turn['remaining'])
+        w = turn['sign']*(max(.10, speed) if departure else speed)
         if not self.safe_patrol_command(pose,0.,w):
             self.stop()
             turn['phase'] = 'BLOCKED'
@@ -305,7 +312,8 @@ class PatrolControl:
         command = Twist()
         command.angular.z = w
         self.velocity_pub.publish(command)
-        self.detail = ('시계' if w < 0 else '반시계')+' 방향으로 뒤쪽 정찰 경로에 정렬 중'
+        label = '첫' if departure else '뒤쪽'
+        self.detail = ('시계' if w < 0 else '반시계')+f' 방향으로 {label} 정찰 경로에 정렬 중'
         return True
 
     def safe_patrol_command(self, pose, v, w):
